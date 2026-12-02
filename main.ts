@@ -11,6 +11,10 @@
 //     tops +0.6% again, add 15% of equity (still under the 50% cap).
 //   * After an exit, wait 30 bars before re-entering the same symbol,
 //     so a whipsaw cannot re-trigger the entry on the next bar.
+//   * Drawdown brake: once equity falls 3% under its peak, stop opening
+//     new positions (open ones are still managed normally). Momentum
+//     entries suffer most right after a regime break; the brake keeps a
+//     bad stretch from compounding while the market settles.
 //   * Long only, no leverage; cash never goes below zero; every order
 //     names max_slippage_bps 300 (3%), far above the ~0.12% a fill
 //     normally moves from the latest close (10 bps fee + 5 bps slip
@@ -41,6 +45,7 @@ const ADD_SIZE_BPS = 1500; // 15% of equity on the pyramid add
 const TRAILING_STOP = 0.01; // exit 1% under the peak close since entry
 const TAKE_PROFIT = 0.02; // exit 2% over the entry close
 const COOLDOWN_BARS = 30; // bars to wait after an exit before re-entry
+const DRAWDOWN_BRAKE_BPS = 300; // 3% under peak equity: no new entries
 const MAX_SLIPPAGE_BPS = 300; // 3%: never binds on a normal fill
 const MIN_NOTIONAL = 1000000n; // 1 USDC, in micro-USDC quote units
 
@@ -53,6 +58,9 @@ interface SymbolState {
 }
 
 const perSymbol = new Map<string, SymbolState>();
+
+// Peak equity seen so far (micro-USDC), for the drawdown brake.
+let peakEquity: bigint | null = null;
 
 function stateFor(symbol: string): SymbolState {
   let s = perSymbol.get(symbol);
@@ -83,6 +91,10 @@ function sizedBuy(state: BarsState, symbol: string, bps: number): bigint {
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (state.warmingUp) return [];
+    if (peakEquity === null || state.equity > peakEquity) peakEquity = state.equity;
+    const entriesBraked =
+      peakEquity !== null &&
+      state.equity * 10000n < peakEquity * BigInt(10000 - DRAWDOWN_BRAKE_BPS);
     const orders: OrderInput[] = [];
 
     for (const bar of batch.bars) {
@@ -126,6 +138,7 @@ await runBars({
       }
 
       // --- flat: look for an entry --------------------------------------
+      if (entriesBraked) continue;
       if (state.seq - s.lastExitSeq <= COOLDOWN_BARS) continue;
       if (s.closes.length <= LOOKBACK_BARS) continue;
       const momentum = close / s.closes[s.closes.length - 1 - LOOKBACK_BARS] - 1;
